@@ -76,6 +76,7 @@ class ScheduleJobOut(BaseModel):
     stale: bool
     current_version: int
     input_version: int
+    attempts: int = 0
     total_extra: Optional[int] = None
     extras: list[ExtraEntry] = []
     timeline: list[TimelineEntry] = []

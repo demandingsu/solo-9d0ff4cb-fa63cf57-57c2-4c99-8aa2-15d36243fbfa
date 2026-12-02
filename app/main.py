@@ -31,8 +31,10 @@ app = FastAPI(
     description=(
         "舞台提示补时与单人服装助理换装调度。可在最多三个提示前加整秒补时"
         "（每处上限 0-20 秒），补时顺延该提示及后续提示；最多登记六次换装，"
-        "返回总补时最少的安排与每次换装的起止秒；排程期间时长更新会被自动纳入，"
-        "结果发出后数据再变则标记 stale 并提示重排。"
+        "返回总补时最少的安排与每次换装的起止秒。排程期间可随时保存新时长："
+        "旧时长的搜索会提前中止并按最新数据重算，单任务计算轮数有上限，"
+        "到顶仍无当前结论时以 reschedule 终态提示重新排程；结果发出后数据再变"
+        "则保留原结果并标记 stale。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -66,10 +68,16 @@ def _job_to_out(row: dict) -> ScheduleJobOut:
     current_version = db.get_version(db.connect())
     stale = current_version != row["input_version"]
     hint = None
-    if row["status"] in ("pending", "running") and stale:
+    if row["status"] == "reschedule":
+        # Persisted terminal hint: must stay readable by job id after restart.
+        hint = row["error"] or (
+            "本任务已达到单任务最大计算轮数，请调用 POST /api/schedules 重新排程。"
+        )
+    elif row["status"] in ("pending", "running") and stale:
         hint = (
             f"排程期间数据已更新（版本 {row['input_version']} → "
-            f"{current_version}），完成时将自动按最新时长计算。"
+            f"{current_version}），正在用旧时长进行的搜索已提前结束，"
+            "将按最新保存的时长重新计算。"
         )
     elif row["status"] in ("feasible", "infeasible") and stale:
         hint = (
@@ -82,6 +90,7 @@ def _job_to_out(row: dict) -> ScheduleJobOut:
         stale=stale,
         current_version=current_version,
         input_version=row["input_version"],
+        attempts=row["attempts"],
         total_extra=row["total_extra"],
         extras=json.loads(row["extras_json"]) if row["extras_json"] else [],
         timeline=json.loads(row["timeline_json"]) if row["timeline_json"] else [],
@@ -241,10 +250,13 @@ def create_schedule() -> dict:
     return _job_to_out(row)
 
 
-@app.get("/api/schedules", tags=["schedules"])
-def list_schedules() -> list[dict]:
+@app.get("/api/schedules", response_model=list[ScheduleJobOut], tags=["schedules"])
+def list_schedules() -> list[ScheduleJobOut]:
     with db.connect() as conn:
-        return db.list_jobs(conn)
+        rows = conn.execute(
+            "SELECT * FROM schedule_jobs ORDER BY id"
+        ).fetchall()
+    return [_job_to_out(dict(r)) for r in rows]
 
 
 @app.get("/api/schedules/{job_id}", response_model=ScheduleJobOut, tags=["schedules"])

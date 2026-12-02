@@ -56,7 +56,12 @@ def _wait_job(client, job_id, timeout=5.0):
         r = client.get(f"/api/schedules/{job_id}")
         assert r.status_code == 200
         body = r.json()
-        if body["status"] in ("feasible", "infeasible", "failed"):
+        if body["status"] in (
+            "feasible",
+            "infeasible",
+            "failed",
+            "reschedule",
+        ):
             return body
         time.sleep(0.03)
     raise AssertionError("job did not finish in time")
@@ -264,3 +269,184 @@ def test_delete_change(client):
     cid = r.json()["id"]
     assert client.delete(f"/api/changes/{cid}").status_code == 204
     assert client.delete(f"/api/changes/{cid}").status_code == 404
+
+
+def test_patch_returns_immediately_during_first_and_recompute(
+    client, monkeypatch
+):
+    """Saving durations never waits for a running first solve or recompute."""
+    from app import worker
+
+    _seed_cues(client, [(0, 10), (20, 10), (50, 10)])
+    r = client.post(
+        "/api/changes",
+        json={"actor": "A", "exit_cue": 1, "return_cue": 3, "duration_seconds": 40},
+    )
+    change_id = r.json()["id"]
+
+    monkeypatch.setattr(worker, "JOB_DELAY", 0.5)
+    r = client.post("/api/schedules")
+    job_id = r.json()["id"]
+    time.sleep(0.15)
+
+    # PATCH during the first calculation returns at once (no write-lock wait).
+    started = time.monotonic()
+    r = client.patch(f"/api/changes/{change_id}", json={"duration_seconds": 55})
+    assert r.status_code == 200
+    assert time.monotonic() - started < 0.2
+
+    # The worker is now recomputing; a second save stays fast as well.
+    time.sleep(0.15)
+    started = time.monotonic()
+    r = client.patch(f"/api/changes/{change_id}", json={"duration_seconds": 45})
+    assert r.status_code == 200
+    assert time.monotonic() - started < 0.2
+
+    job = _wait_job(client, job_id)
+    monkeypatch.setattr(worker, "JOB_DELAY", 0)
+    assert job["status"] == "feasible"
+    assert job["stale"] is False
+    assert job["total_extra"] == 0  # window 50s fits the final 45s duration
+    assert job["assignments"][0]["end_second"] == 45
+
+
+def test_search_aborts_early_when_duration_changes(client, monkeypatch):
+    """The in-flight search for the old durations is cancelled mid-run."""
+    from app import worker
+
+    _seed_cues(client, [(0, 10), (20, 10), (50, 10)])
+    r = client.post(
+        "/api/changes",
+        json={"actor": "A", "exit_cue": 1, "return_cue": 3, "duration_seconds": 40},
+    )
+    change_id = r.json()["id"]
+
+    real_solve = worker.solve
+    seen_cancellable = []
+
+    def spy_solve(cues, changes, is_cancelled=None):
+        if is_cancelled is not None:
+            seen_cancellable.append(True)
+        return real_solve(cues, changes, is_cancelled)
+
+    monkeypatch.setattr(worker, "solve", spy_solve)
+    monkeypatch.setattr(worker, "JOB_DELAY", 0.4)
+
+    r = client.post("/api/schedules")
+    job_id = r.json()["id"]
+    time.sleep(0.1)
+    client.patch(f"/api/changes/{change_id}", json={"duration_seconds": 55})
+
+    job = _wait_job(client, job_id)
+    monkeypatch.setattr(worker, "JOB_DELAY", 0)
+    assert seen_cancellable  # every round was wired to the cancellation flag
+    assert job["status"] == "feasible"
+    assert job["total_extra"] == 5
+    assert job["attempts"] >= 2
+
+
+def test_repeated_patches_hit_round_cap_and_job_ends_reschedule(
+    client, monkeypatch
+):
+    """Endless edits: after MAX_ROUNDS the job terminates with a re-schedule hint."""
+    from app import worker
+
+    assert worker.MAX_ROUNDS == 3
+    _seed_cues(client, [(0, 10), (20, 10), (50, 10)])
+    r = client.post(
+        "/api/changes",
+        json={"actor": "A", "exit_cue": 1, "return_cue": 3, "duration_seconds": 40},
+    )
+    change_id = r.json()["id"]
+
+    monkeypatch.setattr(worker, "JOB_DELAY", 0.4)
+    r = client.post("/api/schedules")
+    job_id = r.json()["id"]
+
+    # Keep mutating so every round is invalidated before its result is emitted.
+    for duration in (42, 44, 46, 48, 50, 52):
+        time.sleep(0.25)
+        pr = client.patch(
+            f"/api/changes/{change_id}", json={"duration_seconds": duration}
+        )
+        assert pr.status_code == 200
+
+    job = _wait_job(client, job_id, timeout=10)
+    monkeypatch.setattr(worker, "JOB_DELAY", 0)
+    assert job["status"] == "reschedule"
+    assert job["attempts"] == worker.MAX_ROUNDS
+    assert "重新排程" in job["hint"]
+    assert job["reasons"] and "计算轮数" in job["reasons"][0]
+
+    # The next job is unaffected and still completes.
+    nid = client.post("/api/schedules").json()["id"]
+    follow = _wait_job(client, nid)
+    assert follow["status"] == "feasible"
+    assert follow["stale"] is False
+
+
+def test_reschedule_hint_survives_worker_restart(client, monkeypatch):
+    """The persisted re-schedule hint is readable by the same job id later."""
+    from app import worker
+
+    _seed_cues(client, [(0, 10), (20, 10), (50, 10)])
+    r = client.post(
+        "/api/changes",
+        json={"actor": "A", "exit_cue": 1, "return_cue": 3, "duration_seconds": 40},
+    )
+    change_id = r.json()["id"]
+
+    monkeypatch.setattr(worker, "JOB_DELAY", 0.3)
+    r = client.post("/api/schedules")
+    job_id = r.json()["id"]
+    for duration in (42, 44, 46, 48, 50):
+        time.sleep(0.2)
+        client.patch(
+            f"/api/changes/{change_id}", json={"duration_seconds": duration}
+        )
+    job = _wait_job(client, job_id, timeout=10)
+    monkeypatch.setattr(worker, "JOB_DELAY", 0)
+    assert job["status"] == "reschedule"
+
+    # Simulate a process restart: fresh worker state, same on-disk database.
+    from app import database as db
+    from app.cancel import controller as cancel_controller
+
+    cancel_controller.bump()  # in-memory generation resets conceptually
+    with db.connect() as conn:
+        row = db.get_job(conn, job_id)
+    reloaded = _job_to_out_safe(row)
+    assert reloaded["status"] == "reschedule"
+    assert reloaded["attempts"] == worker.MAX_ROUNDS
+    assert "重新排程" in reloaded["hint"]
+    assert reloaded["reasons"]
+
+
+def _job_to_out_safe(row):
+    # Reuse the API serialization exactly as GET /api/schedules/{id} does.
+    from app.main import _job_to_out
+
+    return _job_to_out(row).model_dump()
+
+
+def test_finished_schedule_still_queryable_with_stale_hint(client):
+    """Completed schedules keep their original result plus the stale reminder."""
+    _seed_cues(client, [(0, 10), (20, 10), (50, 10)])
+    r = client.post(
+        "/api/changes",
+        json={"actor": "A", "exit_cue": 1, "return_cue": 3, "duration_seconds": 40},
+    )
+    change_id = r.json()["id"]
+    job_id = client.post("/api/schedules").json()["id"]
+    job = _wait_job(client, job_id)
+    assert job["status"] == "feasible"
+    original_extra = job["total_extra"]
+    original_assignments = job["assignments"]
+
+    client.patch(f"/api/changes/{change_id}", json={"duration_seconds": 55})
+    again = client.get(f"/api/schedules/{job_id}").json()
+    assert again["status"] == "feasible"  # original result retained
+    assert again["total_extra"] == original_extra
+    assert again["assignments"] == original_assignments
+    assert again["stale"] is True
+    assert "重新排程" in again["hint"]

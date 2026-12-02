@@ -22,9 +22,20 @@ deterministically.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import combinations, permutations
+from typing import Optional
 
 from .models import MAX_EXTRA_POINTS
+
+
+class SearchCancelled(Exception):
+    """Raised when a newer data version invalidates an in-flight search."""
+
+
+# Check the cancellation callback only every N inner iterations so the
+# callback (a short locked read) never dominates a fast search.
+_CANCEL_CHECK_EVERY = 256
 
 
 def adjusted_times(scheduled: list[int], extras: dict[int, int]) -> list[int]:
@@ -91,8 +102,27 @@ def _bounded_compositions(caps: list[int], total: int) -> list[list[int]]:
     return out
 
 
-def solve(cues: list[dict], changes: list[dict]) -> dict:
-    """Find the minimum-total-extra feasible arrangement."""
+def solve(
+    cues: list[dict],
+    changes: list[dict],
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> dict:
+    """Find the minimum-total-extra feasible arrangement.
+
+    ``is_cancelled`` (when provided) is polled at bounded checkpoints; when it
+    returns True the exhaustive search aborts immediately with
+    :class:`SearchCancelled`, because durations changed mid-search and any
+    result produced here would be stale.
+    """
+    tick = 0
+
+    def checkpoint() -> None:
+        nonlocal tick
+        if is_cancelled is None:
+            return
+        tick += 1
+        if tick % _CANCEL_CHECK_EVERY == 0 and is_cancelled():
+            raise SearchCancelled("duration data changed while scheduling")
     n_cues = len(cues)
     scheduled = [c["scheduled_second"] for c in cues]
     exit_idx = [ch["exit_cue"] - 1 for ch in changes]
@@ -171,6 +201,7 @@ def solve(cues: list[dict], changes: list[dict]) -> dict:
     # is the globally minimal total whenever feasible.
     zero_feasible_order = None
     for order in orders:
+        checkpoint()
         _, reasons = simulate(
             list(order), exit_idx, return_idx, durations, adj0, change_ids
         )
@@ -202,6 +233,7 @@ def solve(cues: list[dict], changes: list[dict]) -> dict:
         upper_total = cap_sum if best is None else min(cap_sum, best["total_extra"] - 1)
         for total in range(1, upper_total + 1):
             for amounts in _bounded_compositions(sub_caps, total):
+                checkpoint()
                 extras_idx = {
                     chosen[pos][0]: amount for pos, amount in enumerate(amounts)
                 }

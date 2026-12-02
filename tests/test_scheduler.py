@@ -241,3 +241,25 @@ def test_duration_update_can_flip_feasibility():
     changes[0]["duration_seconds"] = 40
     res = solve(cues, changes)
     assert res["status"] == "infeasible"
+
+
+def test_solve_raises_when_cancelled():
+    from app.scheduler import SearchCancelled
+
+    # A sizeable instance whose enumeration crosses the checkpoint cadence.
+    cues = make_cues(
+        [0, 10, 20, 30, 40, 50, 60, 70], [20] * 8
+    )
+    changes = [
+        make_change(1, "A", 1, 2, 12),
+        make_change(2, "B", 3, 4, 12),
+        make_change(3, "C", 5, 6, 12),
+        make_change(4, "D", 7, 8, 12),
+    ]
+    # Already-cancelled flag aborts the search rather than returning a result.
+    with pytest.raises(SearchCancelled):
+        solve(cues, changes, is_cancelled=lambda: True)
+
+    # A never-cancelled flag leaves normal solving untouched.
+    res = solve(cues, changes, is_cancelled=lambda: False)
+    assert res["status"] in ("feasible", "infeasible")

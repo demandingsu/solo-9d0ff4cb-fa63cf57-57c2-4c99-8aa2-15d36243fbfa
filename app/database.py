@@ -6,11 +6,14 @@ background worker to coexist.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from typing import Any
+
+from .cancel import controller
 
 _WRITE_LOCK = threading.RLock()
 
@@ -40,6 +43,7 @@ CREATE TABLE IF NOT EXISTS schedule_jobs (
     input_version    INTEGER NOT NULL,
     snapshot_json    TEXT,
     error            TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
     created_at       TEXT    NOT NULL,
     finished_at      TEXT
 );
@@ -66,6 +70,12 @@ def connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _WRITE_LOCK, connect() as conn:
         conn.executescript(SCHEMA)
+        # Lightweight migration for databases created before the retry cap.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedule_jobs)")}
+        if "attempts" not in cols:
+            conn.execute(
+                "ALTER TABLE schedule_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('data_version', '0')"
         )
@@ -95,6 +105,9 @@ def bump_version(conn: sqlite3.Connection) -> int:
         "UPDATE meta SET value = CAST(value AS INTEGER) + 1 "
         "WHERE key = 'data_version'"
     )
+    # Also trip the in-memory cancellation flag so any search running for an
+    # older snapshot aborts and restarts against the newly saved data.
+    controller.bump()
     return get_version(conn)
 
 
@@ -197,11 +210,54 @@ def mark_running(conn: sqlite3.Connection, job_id: int) -> None:
     conn.execute("UPDATE schedule_jobs SET status = 'running' WHERE id = ?", (job_id,))
 
 
+def get_attempts(conn: sqlite3.Connection, job_id: int) -> int:
+    row = conn.execute(
+        "SELECT attempts FROM schedule_jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    return int(row["attempts"]) if row else 0
+
+
+def set_attempts(conn: sqlite3.Connection, job_id: int, attempts: int) -> None:
+    conn.execute(
+        "UPDATE schedule_jobs SET attempts = ? WHERE id = ?", (attempts, job_id)
+    )
+
+
+def mark_reschedule(
+    conn: sqlite3.Connection,
+    job_id: int,
+    attempts: int,
+    input_version: int,
+    snapshot: str,
+    reasons: list[str],
+) -> None:
+    """Terminal state: the retry cap was hit without a current conclusion.
+
+    The hint is persisted (reasons_json + error) so it survives a process
+    restart and can be re-read by the original job id.
+    """
+    conn.execute(
+        "UPDATE schedule_jobs SET status='reschedule', total_extra=NULL, "
+        "extras_json=NULL, timeline_json=NULL, assignments_json=NULL, "
+        "permutation_json=NULL, reasons_json=?, input_version=?, "
+        "snapshot_json=?, error=?, attempts=?, finished_at=? WHERE id=?",
+        (
+            json.dumps(reasons, ensure_ascii=False),
+            input_version,
+            snapshot,
+            "排程计算轮数已达上限仍无法给出当前数据的结论，请重新排程。",
+            attempts,
+            now_iso(),
+            job_id,
+        ),
+    )
+
+
 def save_job_result(conn: sqlite3.Connection, job_id: int, result: dict[str, Any]) -> None:
     conn.execute(
         "UPDATE schedule_jobs SET status=?, total_extra=?, extras_json=?, "
         "timeline_json=?, assignments_json=?, permutation_json=?, reasons_json=?, "
-        "input_version=?, snapshot_json=?, error=?, finished_at=? WHERE id=?",
+        "input_version=?, snapshot_json=?, error=?, attempts=?, finished_at=? WHERE id=?",
         (
             result["status"],
             result.get("total_extra"),
@@ -213,6 +269,7 @@ def save_job_result(conn: sqlite3.Connection, job_id: int, result: dict[str, Any
             result["input_version"],
             result.get("snapshot_json"),
             result.get("error"),
+            result.get("attempts", 0),
             now_iso(),
             job_id,
         ),
@@ -228,7 +285,7 @@ def get_job(conn: sqlite3.Connection, job_id: int) -> dict[str, Any] | None:
 
 def list_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id, status, total_extra, input_version, created_at, finished_at "
+        "SELECT id, status, total_extra, input_version, attempts, created_at, finished_at "
         "FROM schedule_jobs ORDER BY id"
     ).fetchall()
     return [dict(r) for r in rows]

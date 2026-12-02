@@ -18,14 +18,25 @@
   互不重叠。助理可按任意顺序服务各次换装（每个换装不早于其离台点开始）。
 - 优化目标：总补时秒数最少；同总量下确定性平局裁决（补时点更少优先，再按
   提示号/补时向量字典序）。
-- 排程期间允许继续 PATCH 试穿时长：数据带版本号，任务结果发出前若版本已变，
-  自动按最新数据重算；结果发出之后数据再变，GET 会把该任务标记为 `stale`
-  并提示重新排程。
+- 排程期间允许继续 PATCH 试穿时长：保存只走一个极短的写事务，**不等待**
+  正在进行的首算或重算，任何时刻都能立即返回；数据带版本号，每次变更同时
+  推进 SQLite 版本号与内存代际号。
+- 进行中的搜索轮询代际号：一旦时长已保存，正在按旧时长枚举的搜索立即抛
+  `SearchCancelled` 提前结束，worker 按最新数据开新一轮计算，而不是跑完一个
+  注定作废的搜索。
+- 单个任务的计算轮数有上限（`REHEARSAL_MAX_ROUNDS`，默认 3）。达到上限仍拿
+  不到与当前数据一致的结论时，任务以终态 `reschedule` 结束并提示舞监重新
+  排程，worker 继续处理后续任务；该终态连同原因一起入库，重启后凭原任务号
+  仍可查到提示。任务结果只在写锁内复查版本后入库，因此有解/无解都以结果
+  入库时已保存的时长为准。结果发出之后数据再变，GET 会把该任务标记为
+  `stale`，原结果（含无解原因）保留，并提示重新排程。
 
 ## 技术栈
 
 - FastAPI + Pydantic v2，SQLite（WAL 模式，单文件，位于 `/data/rehearsal.db`）
-- 后台单 worker 线程串行处理排程任务（`pending → running → feasible/infeasible`）
+- 后台单 worker 线程串行处理排程任务
+  （`pending → running → feasible/infeasible/reschedule`）；搜索可被新保存的
+  时长取消，单任务计算轮数受 `REHEARSAL_MAX_ROUNDS` 限制
 - 穷举搜索：按“补时点数 1..3、总补时 1..N”有序枚举所有有界整秒组合，并枚举
   最多 6! 种助理服务顺序；找到可行解后对更大总量剪枝，保证返回全局最小总补时。
   单元测试中带独立的暴力参照实现交叉验证。
@@ -41,7 +52,9 @@ docker compose up --build
 
 数据保存在命名卷 `rehearsal-data` 中。想演示“排程进行中改时长”，可把
 `docker-compose.yml` 里的 `REHEARSAL_JOB_DELAY` 调大（例如 `"1"`，单位秒），
-它会给每个排程任务加人工延迟，生产保持 `0`。
+它会给每个排程任务加人工延迟，生产保持 `0`。`REHEARSAL_MAX_ROUNDS`
+（默认 3）控制单任务最大计算轮数，反复改时长超过该轮数即得到
+`reschedule` 终态与重排提示。
 
 ## 接口一览
 
@@ -54,7 +67,7 @@ docker compose up --build
 | PATCH | `/api/changes/{id}` | 更新试穿时长（整秒），排程期间照常可用 |
 | DELETE | `/api/changes/{id}` | 删除换装 |
 | POST | `/api/schedules` | 提交排程（202，返回任务 id，后台计算） |
-| GET | `/api/schedules/{id}` | 取排程结果与 `stale`/重排提示 |
+| GET | `/api/schedules/{id}` | 取排程结果与 `stale`/重排提示（`reschedule` 终态重启后仍可查） |
 | GET | `/api/schedules` | 任务列表 |
 
 排程结果字段：
@@ -63,7 +76,13 @@ docker compose up --build
 - `timeline`：每个提示的预定秒、补时秒、调整后秒
 - `assignments`：每次换装的 `start_second` / `end_second`（统一时间轴，互不重叠）
 - `permutation`：助理服务顺序（换装 id 序列）
+- `attempts`：本任务实际执行的计算轮数（首算 + 因时长变更触发的重算）
 - `status=infeasible` 时 `reasons` 给出排不出的中文说明
+- `status=reschedule` 时任务已结束：轮数到顶仍无法对当前时长给出结论，
+  `hint`/`reasons` 给出重新排程提示，后续任务不受影响；该终态已入库，
+  进程重启后凭原任务号仍能查到
+- 已完成（`feasible`/`infeasible`）的任务在数据再变后保留原结果，
+  `stale=true` 并在 `hint` 中提示重新排程
 
 ## 本地开发与测试（无 Docker 时）
 
@@ -76,9 +95,10 @@ REHEARSAL_DB=/tmp/rehearsal.db pytest
 手动实测脚本（先 `docker compose up`，或本地起 uvicorn）：
 
 ```bash
-scripts/demo.sh overlap   # 两次换装撞时 → 最小补时与不重叠起止秒
-scripts/demo.sh update    # 排程进行中 PATCH 时长 → 按新时长出结果（需 JOB_DELAY>0）
-scripts/demo.sh stale     # 结果发出后改时长 → stale 标记 + 重新排程
+scripts/demo.sh overlap     # 两次换装撞时 → 最小补时与不重叠起止秒
+scripts/demo.sh update      # 排程进行中 PATCH 时长 → 按新时长出结果（需 JOB_DELAY>0）
+scripts/demo.sh reschedule  # 连续改时长 → 达到轮数上限，reschedule 终态 + 重排提示
+scripts/demo.sh stale       # 结果发出后改时长 → stale 标记 + 重新排程
 ```
 
 ## 目录
@@ -86,12 +106,13 @@ scripts/demo.sh stale     # 结果发出后改时长 → stale 标记 + 重新�
 ```
 app/
   main.py        FastAPI 路由与校验
-  scheduler.py   补时/换装调度核心（穷举 + 剪枝）
-  worker.py      后台排程 worker，发出前版本复查
-  database.py    SQLite 建表、版本号与 CRUD
+  scheduler.py   补时/换装调度核心（穷举 + 剪枝，支持取消检查点）
+  cancel.py      进程内代际号：数据变更后让旧搜索提前中止
+  worker.py      后台 worker：取消重算循环、轮数上限与 reschedule 终态
+  database.py    SQLite 建表/迁移、版本号、轮数与 CRUD
   models.py      Pydantic 模型与常量
-tests/           23 个测试（含暴力参照实现、并发更新端到端）
-scripts/demo.sh  三类规定场景的手动实测脚本
+tests/           单元 + 端到端测试（含暴力参照、并发更新、轮数上限、重启查询）
+scripts/demo.sh  四类规定场景的手动实测脚本
 ```
 
 ## 已知约束 / 余项

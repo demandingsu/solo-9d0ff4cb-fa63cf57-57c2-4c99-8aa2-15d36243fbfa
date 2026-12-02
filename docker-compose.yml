@@ -12,6 +12,9 @@ services:
       # 演示“排程期间更新时长”时可调大（秒），生产保持 0
       REHEARSAL_JOB_DELAY: "0"
       REHEARSAL_POLL_INTERVAL: "0.1"
+      # 单任务最大计算轮数：排程期间反复改时长，超过该轮数仍拿不到当前
+      # 结论时，任务以 reschedule 终态结束并提示重新排程
+      REHEARSAL_MAX_ROUNDS: "3"
     restart: unless-stopped
 
 volumes:
